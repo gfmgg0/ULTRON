@@ -2623,6 +2623,469 @@ class MemoryOverlay(_HudOverlay):
         QTimer.singleShot(0, self._rebuild)
 
 
+class VoiceBiometricsOverlay(_HudOverlay):
+    """Interactive HUD modal for Speaker Enrollment, Live Testing, and Total Voice Lock."""
+
+    changed = pyqtSignal()
+    _level_sig = pyqtSignal(float)
+    _status_sig = pyqtSignal(str, str)       # (message, hex_color)
+    _prompt_sig = pyqtSignal(str)
+    _finish_sig = pyqtSignal(bool, str)      # (rebuild_needed, final_message)
+    _OW = 540
+
+    def __init__(self, parent=None, prefill_name: str = "", auto_record: bool = False):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            VoiceBiometricsOverlay {{
+                background: rgba(0, 6, 10, 248);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 8px;
+            }}
+        """)
+        self.setFixedWidth(self._OW)
+        self._busy = False
+        self._prefill_name = prefill_name.strip()
+
+        self._level_sig.connect(self._on_level)
+        self._status_sig.connect(self._on_status)
+        self._prompt_sig.connect(self._on_prompt)
+        self._finish_sig.connect(self._on_finished)
+
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(20, 16, 20, 16)
+        self._lay.setSpacing(7)
+        self._rebuild()
+
+        if auto_record:
+            # Wait briefly so any spoken assistant confirmation finishes first
+            QTimer.singleShot(2800, self._start_guided_enrollment)
+
+    def _clear_layout(self):
+        def _strip(layout):
+            while layout.count():
+                it = layout.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+                elif it.layout() is not None:
+                    _strip(it.layout())
+        _strip(self._lay)
+
+    def _settle(self, before):
+        self._lay.invalidate()
+        self._lay.activate()
+        self.updateGeometry()
+        self.adjustSize()
+        p = self.parentWidget()
+        if p is None:
+            self.update()
+            return
+        self.move(max(0, (p.width() - self.width()) // 2),
+                  max(0, (p.height() - self.height()) // 2))
+        p.update(before.united(self.geometry()))
+        self.update()
+
+    def _rebuild(self):
+        before = self.geometry()
+        saved_name = self._prefill_name
+        if hasattr(self, "_name_edit") and self._name_edit is not None:
+            try:
+                cur_txt = self._name_edit.text().strip()
+                if cur_txt:
+                    saved_name = cur_txt
+            except Exception:
+                pass
+        self._clear_layout()
+
+        from core.voice_id import ENROLLMENT_PROMPTS, cosine_to_pct, get_voice_gate
+        gate = get_voice_gate()
+        store = gate.store
+        profs = store.list_profiles()
+        lock_on = store.voice_lock_enabled
+        thr = store.threshold
+
+        # Header row
+        hdr_row = QHBoxLayout()
+        hdr = QLabel("🔐  BIOMETRIA DE VOZ  &  VOICE LOCK")
+        hdr.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+        hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+        x_btn = QPushButton("✕")
+        x_btn.setFixedSize(24, 24)
+        x_btn.setFont(QFont("Courier New", 10))
+        x_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        x_btn.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
+        x_btn.clicked.connect(self.hide)
+        hdr_row.addWidget(x_btn)
+        self._lay.addLayout(hdr_row)
+
+        sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"color: {C.BORDER}; margin: 1px 0;")
+        self._lay.addWidget(sep)
+
+        # 1. Voice Lock Master Toggle
+        if lock_on and profs:
+            lock_txt = "🔒  BLOQUEIO TOTAL ATIVO — SÓ RESPONDE A VOZES CADASTRADAS"
+            lock_border = C.PRI
+            lock_fg = C.WHITE
+        elif lock_on and not profs:
+            lock_txt = "🔓  VOICE LOCK ARMADO — CADASTRE A 1ª VOZ PARA ATIVAR O BLOQUEIO"
+            lock_border = C.ACC2
+            lock_fg = C.TEXT
+        else:
+            lock_txt = "🔓  VOICE LOCK DESATIVADO — RESPONDE A QUALQUER PESSOA"
+            lock_border = C.BORDER
+            lock_fg = C.TEXT_MED
+
+        self._lock_btn = QPushButton(lock_txt)
+        self._lock_btn.setFixedHeight(32)
+        self._lock_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._lock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._lock_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {lock_fg}; "
+            f"border: 1px solid {lock_border}; border-radius: 5px; padding: 0 10px; }}"
+            f"QPushButton:hover {{ border-color: {C.PRI}; color: {C.WHITE}; }}"
+        )
+        self._lock_btn.clicked.connect(self._toggle_lock)
+        self._lay.addWidget(self._lock_btn)
+
+        # Threshold Slider
+        thr_row = QHBoxLayout()
+        self._thr_lbl = QLabel(f"Rigor Biométrico: {cosine_to_pct(thr):.0f}% (cos {thr:.2f})")
+        self._thr_lbl.setFont(QFont("Courier New", 8))
+        self._thr_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        thr_row.addWidget(self._thr_lbl)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(28, 65)
+        slider.setValue(int(round(thr * 100)))
+        slider.setStyleSheet(
+            f"QSlider::groove:horizontal {{ height: 4px; background: {C.PANEL2}; border-radius: 2px; }}"
+            f"QSlider::handle:horizontal {{ background: {C.PRI}; width: 12px; margin: -4px 0; border-radius: 6px; }}"
+        )
+        slider.valueChanged.connect(self._on_threshold_changed)
+        thr_row.addWidget(slider)
+        self._lay.addLayout(thr_row)
+
+        # 2. Enrollment Wizard Box
+        sec_enroll = QLabel("◈ MODO DE CADASTRO BIOMÉTRICO (3 AMOSTRAS DE VOZ)")
+        sec_enroll.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        sec_enroll.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent; margin-top: 4px;")
+        self._lay.addWidget(sec_enroll)
+
+        name_row = QHBoxLayout()
+        self._name_edit = QLineEdit()
+        self._name_edit.setPlaceholderText("Nome da pessoa autorizada (ex: Gabriel)")
+        self._name_edit.setText(saved_name or ("Gabriel" if not profs else ""))
+        self._name_edit.setFixedHeight(30)
+        self._name_edit.setFont(QFont("Noto Sans", 9))
+        self._name_edit.setStyleSheet(
+            f"QLineEdit {{ background: #000d12; color: {C.WHITE}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 4px 8px; }}"
+            f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}"
+        )
+        name_row.addWidget(self._name_edit)
+        self._lay.addLayout(name_row)
+
+        self._prompt_lbl = QLabel(f'Frase sugerida (1/3):\n"{ENROLLMENT_PROMPTS[0]}"')
+        self._prompt_lbl.setWordWrap(True)
+        self._prompt_lbl.setFont(QFont("Noto Sans", 9))
+        self._prompt_lbl.setStyleSheet(
+            f"color: {C.TEXT}; background: {C.PANEL2}; border: 1px solid {C.BORDER}; "
+            f"border-radius: 5px; padding: 8px 10px;"
+        )
+        self._lay.addWidget(self._prompt_lbl)
+
+        self._meter = QProgressBar()
+        self._meter.setRange(0, 100)
+        self._meter.setValue(0)
+        self._meter.setTextVisible(False)
+        self._meter.setFixedHeight(7)
+        self._meter.setStyleSheet(
+            f"QProgressBar {{ background: #050b10; border: 1px solid {C.BORDER}; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background: {C.PRI}; border-radius: 2px; }}"
+        )
+        self._lay.addWidget(self._meter)
+
+        self._status_lbl = QLabel("Pronto. Digite o nome e clique em Cadastrar Voz (3 amostras de 3.5s).")
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setFont(QFont("Courier New", 8))
+        self._status_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        self._lay.addWidget(self._status_lbl)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self._enroll_btn = QPushButton("🎙  CADASTRAR VOZ (3 AMOSTRAS)")
+        self._enroll_btn.setFixedHeight(32)
+        self._enroll_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._enroll_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._enroll_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.WHITE}; "
+            f"border: 1px solid {C.PRI}; border-radius: 5px; padding: 0 10px; }}"
+            f"QPushButton:hover {{ background: {C.PRI}; }}"
+        )
+        self._enroll_btn.clicked.connect(self._start_guided_enrollment)
+        act_row.addWidget(self._enroll_btn)
+
+        self._test_btn = QPushButton("🧪  TESTAR RECONHECIMENTO")
+        self._test_btn.setFixedHeight(32)
+        self._test_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._test_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL}; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER_B}; border-radius: 5px; padding: 0 10px; }}"
+            f"QPushButton:hover {{ border-color: {C.PRI}; color: {C.WHITE}; }}"
+        )
+        self._test_btn.clicked.connect(self._start_live_test)
+        act_row.addWidget(self._test_btn)
+        self._lay.addLayout(act_row)
+
+        # 3. Registered Profiles List
+        sec_list = QLabel(f"◈ PERFIS AUTORIZADOS ({len(profs)})")
+        sec_list.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        sec_list.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent; margin-top: 4px;")
+        self._lay.addWidget(sec_list)
+
+        if not profs:
+            empty = QLabel("Nenhuma voz cadastrada ainda.")
+            empty.setFont(QFont("Courier New", 8))
+            empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; padding: 4px 0;")
+            self._lay.addWidget(empty)
+        else:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFixedHeight(min(150, 38 * len(profs) + 8))
+            scroll.setStyleSheet(
+                f"QScrollArea {{ border: 1px solid {C.BORDER}; border-radius: 4px; background: transparent; }}"
+            )
+            inner = QWidget()
+            inner.setStyleSheet("background: transparent;")
+            ilay = QVBoxLayout(inner)
+            ilay.setContentsMargins(8, 4, 8, 4)
+            ilay.setSpacing(4)
+            for p in profs:
+                row = QHBoxLayout()
+                lbl = QLabel(f"👤 {p['name']}  ·  {p['samples_count']} amostra(s)")
+                lbl.setFont(QFont("Noto Sans", 9, QFont.Weight.Bold))
+                lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+                row.addWidget(lbl)
+                row.addStretch()
+
+                add_b = QPushButton("+ Amostra")
+                add_b.setFixedHeight(22)
+                add_b.setFont(QFont("Courier New", 7))
+                add_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                add_b.setStyleSheet(
+                    f"QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 0 6px; }}"
+                    f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.PRI}; }}"
+                )
+                add_b.clicked.connect(lambda _, n=p["name"]: self._start_single_sample_append(n))
+                row.addWidget(add_b)
+
+                del_b = QPushButton("Excluir")
+                del_b.setFixedHeight(22)
+                del_b.setFont(QFont("Courier New", 7))
+                del_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                del_b.setStyleSheet(
+                    f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 0 6px; }}"
+                    f"QPushButton:hover {{ color: #ff5555; border-color: #ff5555; }}"
+                )
+                del_b.clicked.connect(lambda _, pid=p["id"]: self._delete_profile(pid))
+                row.addWidget(del_b)
+                ilay.addLayout(row)
+            scroll.setWidget(inner)
+            self._lay.addWidget(scroll)
+
+        close = QPushButton("FECHAR")
+        close.setFixedHeight(28)
+        close.setFont(QFont("Courier New", 8))
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_MED}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.BORDER_B}; }}"
+        )
+        close.clicked.connect(self.hide)
+        self._lay.addWidget(close)
+
+        self._settle(before)
+        QTimer.singleShot(0, lambda g=before: self._settle(g))
+
+    def _toggle_lock(self):
+        if self._busy:
+            return
+        from core.voice_id import get_voice_gate
+        gate = get_voice_gate()
+        new_val = not gate.store.voice_lock_enabled
+        gate.store.set_voice_lock(new_val)
+        if not new_val:
+            gate.reset_session()
+        self.changed.emit()
+        QTimer.singleShot(0, self._rebuild)
+
+    def _on_threshold_changed(self, val: int):
+        from core.voice_id import cosine_to_pct, get_voice_gate
+        thr = get_voice_gate().store.set_threshold(val / 100.0)
+        self._thr_lbl.setText(f"Rigor Biométrico: {cosine_to_pct(thr):.0f}% (cos {thr:.2f})")
+
+    def _delete_profile(self, pid: str):
+        if self._busy:
+            return
+        from core.voice_id import get_voice_gate
+        gate = get_voice_gate()
+        gate.store.delete_profile(pid)
+        gate.reset_session()
+        self.changed.emit()
+        QTimer.singleShot(0, self._rebuild)
+
+    def _on_level(self, lvl: float):
+        if hasattr(self, "_meter") and self._meter is not None:
+            self._meter.setValue(int(max(0.0, min(1.0, lvl)) * 100))
+
+    def _on_status(self, msg: str, color: str):
+        if hasattr(self, "_status_lbl") and self._status_lbl is not None:
+            self._status_lbl.setStyleSheet(f"color: {color}; background: transparent;")
+            self._status_lbl.setText(msg)
+
+    def _on_prompt(self, txt: str):
+        if hasattr(self, "_prompt_lbl") and self._prompt_lbl is not None:
+            self._prompt_lbl.setText(txt)
+
+    def _on_finished(self, rebuild_needed: bool, final_msg: str):
+        self._busy = False
+        self._level_sig.emit(0.0)
+        if hasattr(self, "_enroll_btn"):
+            self._enroll_btn.setEnabled(True)
+        if hasattr(self, "_test_btn"):
+            self._test_btn.setEnabled(True)
+        if rebuild_needed:
+            self.changed.emit()
+            self._rebuild()
+        if final_msg and hasattr(self, "_status_lbl"):
+            ok = not final_msg.startswith("❌") and not final_msg.startswith("🔴")
+            col = "#52ffa8" if ok else "#ff6b6b"
+            self._status_lbl.setStyleSheet(f"color: {col}; background: transparent;")
+            self._status_lbl.setText(final_msg)
+
+    def _start_guided_enrollment(self):
+        if self._busy or not self.isVisible():
+            return
+        name = self._name_edit.text().strip() if hasattr(self, "_name_edit") else ""
+        if not name:
+            self._on_status("⚠️ Digite o nome da pessoa antes de iniciar o cadastro.", "#ffb84d")
+            return
+        self._prefill_name = name
+        self._busy = True
+        self._enroll_btn.setEnabled(False)
+        self._test_btn.setEnabled(False)
+
+        def _worker():
+            from core.voice_id import ENROLLMENT_PROMPTS, compute_embedding, get_voice_gate
+            gate = get_voice_gate()
+            embs = []
+            idx = 0
+            tries = 0
+            while idx < 3 and tries < 6:
+                phrase = ENROLLMENT_PROMPTS[idx]
+                self._prompt_sig.emit(f'Frase ({idx + 1}/3) — Leia em voz alta:\n"{phrase}"')
+                if idx > 0:
+                    self._status_sig.emit(f"⏳ Prepare-se para a amostra {idx + 1}/3…", C.TEXT_MED)
+                    time.sleep(1.1)
+                self._status_sig.emit(
+                    f"🔴 GRAVANDO AMOSTRA {idx + 1}/3 (3.6s) — Fale naturalmente agora…",
+                    "#ff6b6b",
+                )
+                pcm = gate.record_sample(duration_sec=3.6, on_level=self._level_sig.emit)
+                self._level_sig.emit(0.0)
+                self._status_sig.emit(f"⚙️ Extraindo assinatura vocal neural ({idx + 1}/3)…", C.TEXT_MED)
+                emb, voiced_s, err = compute_embedding(pcm, min_voiced_sec=0.85)
+                if emb is None:
+                    tries += 1
+                    self._status_sig.emit(f"⚠️ Amostra {idx + 1}/3: {err} Tentando novamente…", "#ffb84d")
+                    time.sleep(1.3)
+                    continue
+                embs.append(emb)
+                self._status_sig.emit(f"✅ Amostra {idx + 1}/3 validada ({voiced_s:.1f}s de voz limpa)!", "#52ffa8")
+                idx += 1
+
+            if len(embs) < 2:
+                self._finish_sig.emit(False, "❌ Cadastro não concluído: áudio insuficiente no microfone.")
+                return
+
+            prof = gate.store.enroll_embeddings(name=name, embeddings=embs, append=False)
+            gate.store.set_voice_lock(True)
+            self._finish_sig.emit(
+                True,
+                f"✅ Voz de '{prof['name']}' cadastrada ({prof['samples_count']} amostras) e Voice Lock ATIVADO!",
+            )
+
+        threading.Thread(target=_worker, daemon=True, name="voice-enroll-ui").start()
+
+    def _start_single_sample_append(self, target_name: str):
+        if self._busy:
+            return
+        self._busy = True
+        self._enroll_btn.setEnabled(False)
+        self._test_btn.setEnabled(False)
+
+        def _worker():
+            from core.voice_id import ENROLLMENT_PROMPTS, compute_embedding, get_voice_gate
+            gate = get_voice_gate()
+            self._prompt_sig.emit(f'Reforço biométrico para {target_name}:\n"{ENROLLMENT_PROMPTS[1]}"')
+            self._status_sig.emit(f"🔴 GRAVANDO NOVA AMOSTRA PARA '{target_name}' (3.5s)…", "#ff6b6b")
+            pcm = gate.record_sample(duration_sec=3.5, on_level=self._level_sig.emit)
+            emb, voiced_s, err = compute_embedding(pcm, min_voiced_sec=0.80)
+            if emb is None:
+                self._finish_sig.emit(False, f"❌ {err}")
+                return
+            prof = gate.store.enroll_embeddings(name=target_name, embeddings=[emb], append=True)
+            self._finish_sig.emit(
+                True,
+                f"✅ Nova amostra adicionada a '{prof['name']}' (total: {prof['samples_count']} amostras)!",
+            )
+
+        threading.Thread(target=_worker, daemon=True, name="voice-append-ui").start()
+
+    def _start_live_test(self):
+        if self._busy:
+            return
+        from core.voice_id import get_voice_gate
+        gate = get_voice_gate()
+        if not gate.store.has_profiles():
+            self._on_status("⚠️ Cadastre pelo menos uma voz antes de testar o reconhecimento.", "#ffb84d")
+            return
+        self._busy = True
+        self._enroll_btn.setEnabled(False)
+        self._test_btn.setEnabled(False)
+
+        def _worker():
+            self._status_sig.emit("🔴 TESTE AO VIVO (3.2s) — Fale qualquer frase agora…", "#ff6b6b")
+            pcm = gate.record_sample(duration_sec=3.2, on_level=self._level_sig.emit)
+            self._status_sig.emit("⚙️ Comparando timbre vocal com os perfis cadastrados…", C.TEXT_MED)
+            res = gate.store.identify_pcm(pcm, min_voiced_sec=0.60)
+            if res.error:
+                self._finish_sig.emit(False, f"❌ {res.error}")
+                return
+            if res.matched:
+                self._finish_sig.emit(
+                    False,
+                    f"🟢 VOZ RECONHECIDA: {res.speaker_name} — Similaridade {res.similarity_pct:.1f}% (cos {res.cosine_score:.2f} ≥ {res.threshold:.2f})",
+                )
+            else:
+                best_pair = max(res.all_scores.items(), key=lambda kv: kv[1]) if res.all_scores else ("—", 0.0)
+                self._finish_sig.emit(
+                    False,
+                    f"🔴 BLOQUEADO (DESCONHECIDO) — Maior pontuação: {best_pair[0]} com {res.similarity_pct:.1f}% (cos {res.cosine_score:.2f} < {res.threshold:.2f})",
+                )
+
+        threading.Thread(target=_worker, daemon=True, name="voice-test-ui").start()
+
+
 class _ScrollSafeCombo(QComboBox):
     """A dropdown that does not change when you scroll past it.
 
@@ -4297,10 +4760,14 @@ class MainWindow(QMainWindow):
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
     _name_update_sig = pyqtSignal(str, str, str, str, bool)  # (name, user_name, ui_color, voice, force_reconnect)
+    _voice_bio_open_sig = pyqtSignal(str, bool)              # (prefill_name, auto_record)
+    _voice_event_sig    = pyqtSignal(str, str, float)        # (event_type, speaker_name, similarity_pct)
 
     def __init__(self, face_path: str):
         super().__init__()
         self._name_update_sig.connect(self._apply_name_update)
+        self._voice_bio_open_sig.connect(self._open_voice_biometrics)
+        self._voice_event_sig.connect(self._on_voice_biometric_event)
         self._face_path = face_path
         self._hologram_window = None
 
@@ -5287,6 +5754,18 @@ class MainWindow(QMainWindow):
         self._sub_lbl = QLabel("ASSISTENTE PESSOAL  /  CENTRAL DE COMANDO")
         self._sub_lbl.setFont(QFont("Noto Sans", 8)); self._sub_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; border: none; letter-spacing: 1px;")
         brand.addWidget(self._title_lbl); brand.addWidget(self._sub_lbl); lay.addLayout(brand); lay.addStretch()
+
+        self._voice_badge_btn = QPushButton("🔐 Biometria")
+        self._voice_badge_btn.setFixedHeight(32)
+        self._voice_badge_btn.setFont(QFont("Noto Sans", 8, QFont.Weight.Bold))
+        self._voice_badge_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._voice_badge_btn.clicked.connect(lambda: self._open_voice_biometrics())
+        lay.addWidget(self._voice_badge_btn)
+        self._voice_badge_reset_timer = QTimer(self)
+        self._voice_badge_reset_timer.setSingleShot(True)
+        self._voice_badge_reset_timer.timeout.connect(self._refresh_voice_lock_badge)
+        QTimer.singleShot(150, self._refresh_voice_lock_badge)
+
         for attr, title, callback in (("_drawer_btn", "Configurações", self._toggle_drawer), ("_ctrl_btn", "Controles", self._toggle_controls)):
             button = QPushButton(title); button.setCheckable(True); button.setFixedHeight(36)
             button.setFont(QFont("Noto Sans", 9)); button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -5300,6 +5779,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(apps)
         menu.setStyleSheet(f"QMenu {{background:{C.PANEL};color:{C.TEXT};padding:8px;}} QMenu::item:selected {{background:{C.PANEL2};}}")
         menu.addAction("Holo Motion · movimento 3D", lambda: self._handle_hologram("open"))
+        menu.addAction("Biometria de Voz · Voice Lock", lambda: self._open_voice_biometrics())
         apps.setMenu(menu)
         lay.addWidget(apps)
         lay.addSpacing(18)
@@ -5510,6 +5990,14 @@ class MainWindow(QMainWindow):
         mem_btn.setStyleSheet(_BTN_STYLE_DIM)
         mem_btn.clicked.connect(self._open_memory_panel)
         lay.addWidget(mem_btn)
+
+        vbio_btn = QPushButton("🔐  BIOMETRIA DE VOZ")
+        vbio_btn.setFixedHeight(26)
+        vbio_btn.setFont(QFont("Courier New", 7))
+        vbio_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        vbio_btn.setStyleSheet(_BTN_STYLE_DIM)
+        vbio_btn.clicked.connect(lambda: self._open_voice_biometrics())
+        lay.addWidget(vbio_btn)
 
         plugin_btn = QPushButton("🧩  PLUGINS")
         plugin_btn.setFixedHeight(26)
@@ -6746,6 +7234,85 @@ class MainWindow(QMainWindow):
         self._centre_overlay(ov)
         self._memory_overlay = ov
 
+    # ── Voice biometrics & Voice Lock panel ──────────────────────────────────
+
+    def _open_voice_biometrics(self, prefill_name: str = "", auto_record: bool = False):
+        prev = getattr(self, "_voice_bio_overlay", None)
+        if prev is not None:
+            try:
+                prev.hide()
+                prev.deleteLater()
+            except Exception:
+                pass
+        ov = VoiceBiometricsOverlay(
+            parent=self.centralWidget(),
+            prefill_name=prefill_name,
+            auto_record=auto_record,
+        )
+        ov.changed.connect(self._refresh_voice_lock_badge)
+        self._centre_overlay(ov)
+        self._voice_bio_overlay = ov
+
+    def _refresh_voice_lock_badge(self):
+        btn = getattr(self, "_voice_badge_btn", None)
+        if btn is None:
+            return
+        try:
+            from core.voice_id import get_voice_gate
+            st = get_voice_gate().status_summary()
+            if st["effective_lock_active"]:
+                if st["active_speaker"]:
+                    btn.setText(f"🟢 {st['active_speaker']} ({st['active_similarity_pct']:.0f}%)")
+                    btn.setStyleSheet(
+                        f"QPushButton {{ color: #52ffa8; background: {C.PANEL}; "
+                        f"border: 1px solid #2ea86f; border-radius: 8px; padding: 0 11px; }}"
+                        f"QPushButton:hover {{ border-color: {C.PRI}; }}"
+                    )
+                else:
+                    btn.setText("🔒 Voice Lock")
+                    btn.setStyleSheet(
+                        f"QPushButton {{ color: {C.WHITE}; background: {C.PANEL}; "
+                        f"border: 1px solid {C.PRI}; border-radius: 8px; padding: 0 11px; }}"
+                        f"QPushButton:hover {{ background: {C.PANEL2}; }}"
+                    )
+            elif st["profiles_count"] == 0:
+                btn.setText("🔓 Cadastrar Voz")
+                btn.setStyleSheet(
+                    f"QPushButton {{ color: {C.TEXT_DIM}; background: {C.PANEL}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 8px; padding: 0 11px; }}"
+                    f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.PRI}; }}"
+                )
+            else:
+                btn.setText("🔓 Voice Lock Off")
+                btn.setStyleSheet(
+                    f"QPushButton {{ color: {C.TEXT_MED}; background: {C.PANEL}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 8px; padding: 0 11px; }}"
+                    f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.PRI}; }}"
+                )
+        except Exception:
+            pass
+
+    def _on_voice_biometric_event(self, event_type: str, speaker_name: str, similarity_pct: float):
+        btn = getattr(self, "_voice_badge_btn", None)
+        if btn is None:
+            return
+        if event_type == "verified" and speaker_name:
+            btn.setText(f"🟢 {speaker_name} ({similarity_pct:.0f}%)")
+            btn.setStyleSheet(
+                f"QPushButton {{ color: #52ffa8; background: {C.PANEL}; "
+                f"border: 1px solid #2ea86f; border-radius: 8px; padding: 0 11px; }}"
+            )
+            self._voice_badge_reset_timer.start(10500)
+        elif event_type == "blocked":
+            btn.setText("🔴 Voz Bloqueada")
+            btn.setStyleSheet(
+                f"QPushButton {{ color: #ff6b6b; background: {C.PANEL}; "
+                f"border: 1px solid #ff4d4d; border-radius: 8px; padding: 0 11px; }}"
+            )
+            self._voice_badge_reset_timer.start(3500)
+        else:
+            self._refresh_voice_lock_badge()
+
     # ── Irreversible-action confirmation ─────────────────────────────────────
 
     def _show_confirm_banner(self, title: str, detail: str):
@@ -7190,6 +7757,18 @@ class JarvisUI:
     def apply_assistant_switch(self, name: str, user_name: str = "", ui_color: str = "", voice: str = "", force_reconnect: bool = False) -> None:
         """Thread-safe: Switch the assistant identity, theme color, and voice across UI and config."""
         self._win._name_update_sig.emit(str(name), str(user_name), str(ui_color), str(voice), force_reconnect)
+
+    def open_voice_biometrics(self, prefill_name: str = "", auto_record: bool = False) -> None:
+        """Thread-safe: Open the Voice Biometrics & Voice Lock HUD modal."""
+        self._win._voice_bio_open_sig.emit(str(prefill_name or ""), bool(auto_record))
+
+    def refresh_voice_lock_badge(self) -> None:
+        """Thread-safe: Refresh the Voice Lock status pill in the HUD header."""
+        self._win._voice_event_sig.emit("refresh", "", 0.0)
+
+    def notify_voice_biometric_event(self, event_type: str, speaker_name: str = "", similarity_pct: float = 0.0) -> None:
+        """Thread-safe: Update the HUD Voice Lock pill on verified/blocked speaker events."""
+        self._win._voice_event_sig.emit(str(event_type), str(speaker_name or ""), float(similarity_pct))
 
     def start_speaking(self):
         self.set_state("SPEAKING")

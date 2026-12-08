@@ -712,6 +712,14 @@ class JarvisLive:
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
 
+        # ── Voice Biometrics & Total Voice Lock Gate ───────────────────
+        from core.voice_id import get_voice_gate, warmup_async
+        self._voice_gate = get_voice_gate()
+        self._voice_gate.on_event = self._on_voice_gate_event
+        self._last_blocked_voice_log_ts = 0.0
+        self._last_logged_speaker = ""
+        warmup_async(notify=self.ui.write_log)
+
         _base_dir = Path(__file__).resolve().parent
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
 
@@ -1295,7 +1303,11 @@ class JarvisLive:
             f"- Whenever the user asks to switch, change to, or call ULTRON (e.g. 'mudar para Ultron', 'chame o Ultron', 'Ultron assuma', 'trocar para Ultron', 'volte para o Ultron'), call the tool `switch_assistant` with `assistant='ultron'`.\n"
             f"SELF-CODE MODIFICATION RULES:\n"
             f"- Whenever the user asks you to modify, rewrite, improve, fix, or add features to YOUR OWN code or files (e.g. 'altere seu código', 'mude seu código', 'adicione uma função no seu sistema', 'peça ao Antigravity para modificar...', 'altere o arquivo X'), you MUST call the tool `modify_self_code`.\n"
-            f"- Inform the user that you are consulting your software engineer (Antigravity) to apply the code changes, and then report the outcome to the user.\n\n"
+            f"- Inform the user that you are consulting your software engineer (Antigravity) to apply the code changes, and then report the outcome to the user.\n"
+            f"VOICE BIOMETRICS & VOICE LOCK RULES:\n"
+            f"- You have a built-in Neural Voice Biometrics & Total Voice Lock system (`voice_biometrics`).\n"
+            f"- Whenever the user asks to register/enroll a voice or enter voice registration mode (e.g. 'cadastre minha voz', 'modo de cadastro de voz', 'cadastrar voz de...', 'abrir biometria de voz'), call `voice_biometrics` with `action='enroll'` (or `action='open_panel'`).\n"
+            f"- Whenever the user asks who is speaking, if you recognize their voice, to list enrolled voices, or to toggle Voice Lock, call `voice_biometrics` (`status`, `list`, `set_lock`, or `delete`).\n\n"
         )
 
         # Everything the model is told about *itself* is derived here, not
@@ -1734,18 +1746,24 @@ class JarvisLive:
                 return
             
             if not self.ui.muted and not self._phone_active:
-                data = indata.tobytes()
-                loop.call_soon_threadsafe(
-                    self.out_queue.put_nowait,
-                    {"data": data, "mime_type": "audio/pcm"}
-                )
+                lvl = _pcm_level(indata)
                 # Feed the live mic level to the HUD so the waveform reacts to
                 # the user's actual voice while listening. Purely cosmetic — any
                 # failure here must never disturb the mic.
                 try:
-                    self.ui.set_audio_level(_pcm_level(indata))
+                    self.ui.set_audio_level(lvl)
                 except Exception:
                     pass
+                data = indata.tobytes()
+                allowed_frames = self._voice_gate.process_mic_frame(data, lvl)
+                for frame_bytes in allowed_frames:
+                    try:
+                        loop.call_soon_threadsafe(
+                            self.out_queue.put_nowait,
+                            {"data": frame_bytes, "mime_type": "audio/pcm"},
+                        )
+                    except Exception:
+                        pass
 
         try:
             def _open_mic(dev):
@@ -2451,10 +2469,39 @@ class JarvisLive:
             with self._speaking_lock:
                 speaking = self._is_speaking
             if not speaking and not self.ui.muted:
-                try:
-                    self.out_queue.put_nowait(chunk)
-                except asyncio.QueueFull:
-                    pass
+                raw_pcm = chunk.get("data") if isinstance(chunk, dict) else None
+                if isinstance(raw_pcm, (bytes, bytearray)):
+                    for frame_bytes in self._voice_gate.process_mic_frame(bytes(raw_pcm)):
+                        try:
+                            self.out_queue.put_nowait({"data": frame_bytes, "mime_type": chunk.get("mime_type", "audio/pcm")})
+                        except asyncio.QueueFull:
+                            pass
+                else:
+                    try:
+                        self.out_queue.put_nowait(chunk)
+                    except asyncio.QueueFull:
+                        pass
+
+    def _on_voice_gate_event(self, event_type: str, res) -> None:
+        """Receive real-time verified / blocked speaker notifications from VoiceLockGate."""
+        try:
+            self.ui.notify_voice_biometric_event(event_type, res.speaker_name, res.similarity_pct)
+            now = time.monotonic()
+            if event_type == "verified" and res.speaker_name:
+                if res.speaker_name != self._last_logged_speaker:
+                    self._last_logged_speaker = res.speaker_name
+                    self.ui.write_log(
+                        f"SYS: Voz identificada — {res.speaker_name} ({res.similarity_pct:.0f}%)."
+                    )
+            elif event_type == "blocked":
+                self._last_logged_speaker = ""
+                if (now - self._last_blocked_voice_log_ts) >= 8.0:
+                    self._last_blocked_voice_log_ts = now
+                    self.ui.write_log(
+                        f"SYS: Voice Lock bloqueou voz não autorizada ({res.similarity_pct:.0f}%)."
+                    )
+        except Exception as exc:
+            print(f"[VoiceID] UI event error: {exc}")
 
     def _on_phone_connected(self) -> None:
         self.ui.write_log("SYS: Phone connected via Remote Dashboard.")
