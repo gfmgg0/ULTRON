@@ -1307,7 +1307,10 @@ class JarvisLive:
             f"VOICE BIOMETRICS & VOICE LOCK RULES:\n"
             f"- You have a built-in Neural Voice Biometrics & Total Voice Lock system (`voice_biometrics`).\n"
             f"- Whenever the user asks to register/enroll a voice or enter voice registration mode (e.g. 'cadastre minha voz', 'modo de cadastro de voz', 'cadastrar voz de...', 'abrir biometria de voz'), call `voice_biometrics` with `action='enroll'` (or `action='open_panel'`).\n"
-            f"- Whenever the user asks who is speaking, if you recognize their voice, to list enrolled voices, or to toggle Voice Lock, call `voice_biometrics` (`status`, `list`, `set_lock`, or `delete`).\n\n"
+            f"- Whenever the user asks who is speaking, if you recognize their voice, to list enrolled voices, or to toggle Voice Lock, call `voice_biometrics` (`status`, `list`, `set_lock`, or `delete`).\n"
+            f"MARVEL POKÉMON PIXEL AVATARS RULES:\n"
+            f"- You have a built-in Pokémon-style Marvel (MCU & Comics) Pixel Avatar engine & generator (`pixel_avatar`) supporting Gen 5 (Black/White), Gen 3 (GBA), Mystery Dungeon portraits, and Combo mode.\n"
+            f"- Whenever the user asks to activate, change, generate, or open Marvel pixel/Pokémon avatars (e.g. 'coloque o avatar do Wolverine', 'abra a galeria de avatares', 'crie um avatar pixelizado do Venom', 'estilo Pokémon GBA', 'volte para a esfera neural'), call `pixel_avatar`.\n\n"
         )
 
         # Everything the model is told about *itself* is derived here, not

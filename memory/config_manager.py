@@ -180,11 +180,11 @@ def save_push_to_talk_enabled(enabled: bool) -> None:
     _save_flag("push_to_talk_enabled", enabled)
 
 
-HUD_STYLES = ("matrix", "face", "core")
+HUD_STYLES = ("matrix", "pixel", "face", "core")
 
 
 def get_hud_style() -> str:
-    """Which centrepiece the HUD draws: the 3D neural sphere ('matrix'), the animated head ('face'), or reactor core ('core')."""
+    """Which centrepiece the HUD draws: 'matrix' (3D neural sphere), 'pixel' (Pokémon Marvel pixel avatar), 'face', or 'core'."""
     v = str(load_api_keys().get("hud_style", "matrix")).strip().lower()
     return v if v in HUD_STYLES else "matrix"
 
@@ -192,6 +192,47 @@ def get_hud_style() -> str:
 def save_hud_style(style: str) -> None:
     s = str(style or "").strip().lower()
     _save_flag("hud_style", s if s in HUD_STYLES else "matrix")
+
+
+def get_pixel_avatar_config() -> dict:
+    """Return stored Pokémon Marvel pixel avatar configuration."""
+    raw = load_api_keys().get("pixel_avatar")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    return {
+        "character_id": str(cfg.get("character_id") or "ultron_mcu").strip(),
+        "pixel_style": str(cfg.get("pixel_style") or "combo").strip().lower(),
+        "auto_persona_sync": bool(cfg.get("auto_persona_sync", True)),
+    }
+
+
+def save_pixel_avatar_config(
+    character_id: str | None = None,
+    pixel_style: str | None = None,
+    auto_persona_sync: bool | None = None,
+) -> dict:
+    """Persist pixel avatar selection & Pokémon style to config/api_keys.json."""
+    ensure_config_dir()
+    data: dict = {}
+    if CONFIG_FILE.exists():
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    cur = dict(data.get("pixel_avatar") or {})
+    if character_id is not None:
+        cur["character_id"] = str(character_id).strip() or "ultron_mcu"
+    if pixel_style is not None:
+        ps = str(pixel_style).strip().lower()
+        if ps in ("combo", "gen5", "gen3", "pmd"):
+            cur["pixel_style"] = ps
+    if auto_persona_sync is not None:
+        cur["auto_persona_sync"] = bool(auto_persona_sync)
+    cur.setdefault("character_id", "ultron_mcu")
+    cur.setdefault("pixel_style", "combo")
+    cur.setdefault("auto_persona_sync", True)
+    data["pixel_avatar"] = cur
+    CONFIG_FILE.write_text(json.dumps(data, indent=4, ensure_ascii=False), encoding="utf-8")
+    return cur
 
 
 # ── Live-session tuning ──────────────────────────────────────────────────────

@@ -66,6 +66,11 @@ try:
 except Exception:
     HoloNeuralSphere = None
 
+try:
+    from core.pixel_avatars import HoloPixelAvatar
+except Exception:
+    HoloPixelAvatar = None
+
 
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -444,6 +449,13 @@ class HudCanvas(QWidget):
             except Exception:
                 self._matrix = None
 
+        self._pixel_avatar = None
+        if HoloPixelAvatar is not None:
+            try:
+                self._pixel_avatar = HoloPixelAvatar()
+            except Exception:
+                self._pixel_avatar = None
+
         # Which centrepiece to draw. Read once here and changed live by the
         # settings toggle; the avatar and matrix objects are kept either way so switching
         # back is instant and costs no reload.
@@ -630,6 +642,10 @@ class HudCanvas(QWidget):
         if self._matrix is not None and self.hud_style in ("matrix", "core"):
             self._matrix.step(dt, amp, speaking=self.speaking,
                               muted=self.muted, state=self.state)
+        elif self._pixel_avatar is not None and self.hud_style == "pixel":
+            self._pixel_avatar.step(dt, amp, speaking=self.speaking,
+                                    muted=self.muted, state=self.state,
+                                    v_open=v_open or 0.0)
         elif self._avatar is not None and self.hud_style == "face":
             self._avatar.step(dt, amp, speaking=self.speaking,
                               muted=self.muted, state=self.state,
@@ -909,6 +925,11 @@ class HudCanvas(QWidget):
                                main=_main, acc=_acc, bg=qcol(C.BG),
                                name=self._assistant_name, state=self.state,
                                speaking=self.speaking, muted=self.muted)
+        elif self._pixel_avatar is not None and self.hud_style == "pixel":
+            self._pixel_avatar.paint(p, cx, _band_t + _band_h / 2.0, _r * 0.82, W, _band_h,
+                                     main=_main, acc=_acc, bg=qcol(C.BG),
+                                     name=self._assistant_name, state=self.state,
+                                     speaking=self.speaking, muted=self.muted)
         elif self._avatar is not None and self.hud_style == "face":
             _r_head = min(fw * 0.355, _band_h / (self._avatar.SPAN + 0.08))
             _head_cy = _band_t + (_band_h - self._avatar.SPAN * _r_head) / 2.0 + _r_head
@@ -3086,6 +3107,324 @@ class VoiceBiometricsOverlay(_HudOverlay):
         threading.Thread(target=_worker, daemon=True, name="voice-test-ui").start()
 
 
+class PixelAvatarGalleryOverlay(_HudOverlay):
+    """Interactive Gallery & Generator for Pokémon-style Marvel Pixel Avatars (Gen 5, GBA, PMD)."""
+
+    applied = pyqtSignal(str, str, bool)     # (character_id, pixel_style, activate_pixel_hud)
+    _gen_done_sig = pyqtSignal(bool, str, str)  # (ok, character_id, message)
+    _OW = 620
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            PixelAvatarGalleryOverlay {{
+                background: rgba(0, 6, 10, 248);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 8px;
+            }}
+        """)
+        self.setFixedWidth(self._OW)
+        self._busy = False
+        self._gen_done_sig.connect(self._on_gen_finished)
+
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(18, 14, 18, 14)
+        self._lay.setSpacing(7)
+        self._rebuild()
+
+    def _clear_layout(self):
+        def _strip(layout):
+            while layout.count():
+                it = layout.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+                elif it.layout() is not None:
+                    _strip(it.layout())
+        _strip(self._lay)
+
+    def _settle(self, before):
+        self._lay.invalidate()
+        self._lay.activate()
+        self.updateGeometry()
+        self.adjustSize()
+        p = self.parentWidget()
+        if p is None:
+            self.update()
+            return
+        self.move(max(0, (p.width() - self.width()) // 2),
+                  max(0, (p.height() - self.height()) // 2))
+        p.update(before.united(self.geometry()))
+        self.update()
+
+    def _rebuild(self, status_msg: str = ""):
+        before = self.geometry()
+        self._clear_layout()
+
+        from PyQt6.QtGui import QIcon
+        from PyQt6.QtCore import QSize
+        from core.pixel_avatars import get_all_characters, render_battle_sprite, render_pmd_portrait
+        from memory.config_manager import get_hud_style, get_pixel_avatar_config
+
+        cfg = get_pixel_avatar_config()
+        cur_cid = cfg["character_id"]
+        cur_style = cfg["pixel_style"]
+        cur_hud = get_hud_style()
+        chars = get_all_characters()
+
+        # Header
+        hdr_row = QHBoxLayout()
+        hdr = QLabel("👾  AVATARES MARVEL · PIXEL ART POKÉMON (MCU & HQs)")
+        hdr.setFont(QFont("Courier New", 10, QFont.Weight.Bold))
+        hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+        x_btn = QPushButton("✕")
+        x_btn.setFixedSize(24, 24)
+        x_btn.setFont(QFont("Courier New", 10))
+        x_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        x_btn.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
+        x_btn.clicked.connect(self.hide)
+        hdr_row.addWidget(x_btn)
+        self._lay.addLayout(hdr_row)
+
+        sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"color: {C.BORDER}; margin: 1px 0;")
+        self._lay.addWidget(sep)
+
+        # 1. Pokémon Style Selector Tabs (Todos / Gen 5 / GBA Gen 3 / Mystery Dungeon)
+        st_lbl = QLabel("◈ ESTILO POKÉMON:")
+        st_lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        st_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
+        self._lay.addWidget(st_lbl)
+
+        st_row = QHBoxLayout()
+        st_row.setSpacing(6)
+        style_defs = [
+            ("combo", "🔀 TODOS (COMBO)"),
+            ("gen5", "⚡ GEN 5 (B/W)"),
+            ("gen3", "🎮 GBA (GEN 3)"),
+            ("pmd", "💬 MYSTERY DUNGEON"),
+        ]
+        for sid, sname in style_defs:
+            active = (cur_style == sid)
+            b = QPushButton(sname)
+            b.setFixedHeight(28)
+            b.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton {{ background: {C.PRI if active else C.PANEL2}; "
+                f"color: {C.WHITE if active else C.TEXT_MED}; "
+                f"border: 1px solid {C.PRI if active else C.BORDER}; border-radius: 4px; padding: 0 6px; }}"
+                f"QPushButton:hover {{ border-color: {C.PRI}; color: {C.WHITE}; }}"
+            )
+            b.clicked.connect(lambda _, s=sid: self._pick_style(s))
+            st_row.addWidget(b)
+        self._lay.addLayout(st_row)
+
+        # 2. Marvel Character Grid (3 columns with crisp Nearest-Neighbor pixel icons!)
+        ch_lbl = QLabel(f"◈ ESCOLHA O PERSONAGEM ({len(chars)} DISPONÍVEIS — CLIQUE PARA ATIVAR NO HUD):")
+        ch_lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        ch_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent; margin-top: 2px;")
+        self._lay.addWidget(ch_lbl)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedHeight(265)
+        scroll.setStyleSheet(
+            f"QScrollArea {{ border: 1px solid {C.BORDER}; border-radius: 5px; background: #03070c; }}"
+        )
+        grid_host = QWidget()
+        grid_host.setStyleSheet("background: transparent;")
+        grid = QGridLayout(grid_host)
+        grid.setContentsMargins(6, 6, 6, 6)
+        grid.setSpacing(6)
+
+        for idx, (cid, bp) in enumerate(chars.items()):
+            selected = (cid == cur_cid and cur_hud == "pixel")
+            if cur_style == "pmd":
+                thumb_qimg = render_pmd_portrait(bp, phase=0.2, speaking=False)
+            else:
+                thumb_qimg = render_battle_sprite(bp, phase=0.2, gba_mode=(cur_style == "gen3"))
+            pix = QPixmap.fromImage(thumb_qimg).scaled(
+                44, 44, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation
+            )
+            types_txt = "/".join((bp.get("types") or ["HERÓI"])[:2])
+            card = QPushButton(f" {bp['name']}\n [{types_txt}]")
+            card.setIcon(QIcon(pix))
+            card.setIconSize(QSize(44, 44))
+            card.setFixedHeight(56)
+            card.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            glow_hex = bp.get("glow", C.PRI)
+            card.setStyleSheet(
+                f"QPushButton {{ text-align: left; padding: 4px 6px; "
+                f"background: {'#111c2d' if selected else C.PANEL2}; "
+                f"color: {C.WHITE if selected else C.TEXT}; "
+                f"border: {'2px' if selected else '1px'} solid {glow_hex if selected else C.BORDER}; "
+                f"border-radius: 6px; }}"
+                f"QPushButton:hover {{ border: 1px solid {glow_hex}; color: {C.WHITE}; background: #0e1726; }}"
+            )
+            card.clicked.connect(lambda _, c_id=cid: self._pick_character(c_id))
+            grid.addWidget(card, idx // 3, idx % 3)
+
+        scroll.setWidget(grid_host)
+        self._lay.addWidget(scroll)
+
+        # 3. Custom Marvel Character Generator Bar
+        gen_lbl = QLabel("◈ GERAR NOVO PERSONAGEM DA MARVEL (MCU / HQs):")
+        gen_lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        gen_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent; margin-top: 2px;")
+        self._lay.addWidget(gen_lbl)
+
+        gen_row = QHBoxLayout()
+        gen_row.setSpacing(6)
+        self._gen_edit = QLineEdit()
+        self._gen_edit.setPlaceholderText("Ex: Venom, Pantera Negra, Motoqueiro Fantasma, Magneto, Hulk, Ciclope…")
+        self._gen_edit.setFixedHeight(30)
+        self._gen_edit.setFont(QFont("Noto Sans", 9))
+        self._gen_edit.setStyleSheet(
+            f"QLineEdit {{ background: #000d12; color: {C.WHITE}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 4px 8px; }}"
+            f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}"
+        )
+        self._gen_edit.returnPressed.connect(self._generate_custom)
+        gen_row.addWidget(self._gen_edit)
+
+        self._gen_btn = QPushButton("✨ CRIAR AVATAR")
+        self._gen_btn.setFixedHeight(30)
+        self._gen_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._gen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gen_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.WHITE}; "
+            f"border: 1px solid {C.PRI}; border-radius: 4px; padding: 0 12px; }}"
+            f"QPushButton:hover {{ background: {C.PRI}; }}"
+        )
+        self._gen_btn.clicked.connect(self._generate_custom)
+        gen_row.addWidget(self._gen_btn)
+        self._lay.addLayout(gen_row)
+
+        self._status_lbl = QLabel(status_msg or "Dica: você também pode pedir por voz ('Ultron, mude o avatar para o Wolverine').")
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setFont(QFont("Courier New", 7))
+        self._status_lbl.setStyleSheet(f"color: {'#52ffa8' if status_msg else C.TEXT_DIM}; background: transparent;")
+        self._lay.addWidget(self._status_lbl)
+
+        # 4. Bottom Action Row (Export PNGs / Switch back to Neural Sphere / Close)
+        bot = QHBoxLayout()
+        bot.setSpacing(6)
+
+        exp_btn = QPushButton("💾 EXPORTAR PNG / SPRITESHEET")
+        exp_btn.setFixedHeight(28)
+        exp_btn.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        exp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        exp_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER_B}; border-radius: 4px; padding: 0 8px; }}"
+            f"QPushButton:hover {{ border-color: {C.PRI}; color: {C.WHITE}; }}"
+        )
+        exp_btn.clicked.connect(self._export_current)
+        bot.addWidget(exp_btn)
+
+        mode_txt = "🌀 VOLTAR P/ ESFERA NEURAL" if cur_hud == "pixel" else "👾 ATIVAR AVATAR NO HUD"
+        mode_btn = QPushButton(mode_txt)
+        mode_btn.setFixedHeight(28)
+        mode_btn.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mode_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 0 8px; }}"
+            f"QPushButton:hover {{ border-color: {C.PRI}; color: {C.WHITE}; }}"
+        )
+        mode_btn.clicked.connect(lambda: self._toggle_hud_mode(cur_hud != "pixel"))
+        bot.addWidget(mode_btn)
+
+        close_btn = QPushButton("FECHAR")
+        close_btn.setFixedHeight(28)
+        close_btn.setFont(QFont("Courier New", 7))
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_MED}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 0 10px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.BORDER_B}; }}"
+        )
+        close_btn.clicked.connect(self.hide)
+        bot.addWidget(close_btn)
+        self._lay.addLayout(bot)
+
+        self._settle(before)
+        QTimer.singleShot(0, lambda g=before: self._settle(g))
+
+    def _pick_style(self, style_id: str):
+        from memory.config_manager import get_pixel_avatar_config
+        cid = get_pixel_avatar_config()["character_id"]
+        self.applied.emit(cid, style_id, True)
+        QTimer.singleShot(0, lambda: self._rebuild(f"✅ Estilo Pokémon alterado para '{style_id.upper()}' e ativado no HUD!"))
+
+    def _pick_character(self, cid: str):
+        from memory.config_manager import get_pixel_avatar_config
+        st = get_pixel_avatar_config()["pixel_style"]
+        self.applied.emit(cid, st, True)
+        QTimer.singleShot(0, lambda: self._rebuild(f"✅ Avatar ativado no centro do HUD!"))
+
+    def _toggle_hud_mode(self, activate_pixel: bool):
+        from memory.config_manager import get_pixel_avatar_config
+        cfg = get_pixel_avatar_config()
+        self.applied.emit(cfg["character_id"], cfg["pixel_style"], activate_pixel)
+        msg = "✅ Modo Pixel Avatar Pokémon ativado no HUD!" if activate_pixel else "🌀 Esfera Neural 3D restaurada no HUD."
+        QTimer.singleShot(0, lambda: self._rebuild(msg))
+
+    def _export_current(self):
+        from core.pixel_avatars import export_character_sprites
+        from memory.config_manager import get_pixel_avatar_config
+        cid = get_pixel_avatar_config()["character_id"]
+        files = export_character_sprites(cid)
+        folder = files[0].parent if files else "downloads/pixel_avatars"
+        self._status_lbl.setStyleSheet("color: #52ffa8; background: transparent;")
+        self._status_lbl.setText(f"✅ {len(files)} PNGs (Gen5, GBA, PMD e Spritesheet 4-frames) salvos em: {folder}")
+
+    def _generate_custom(self):
+        if self._busy:
+            return
+        q = self._gen_edit.text().strip()
+        if not q:
+            self._status_lbl.setStyleSheet("color: #ffb84d; background: transparent;")
+            self._status_lbl.setText("⚠️ Digite o nome de um personagem da Marvel (ex: Venom, Magneto, Hulk).")
+            return
+        self._busy = True
+        self._gen_btn.setEnabled(False)
+        self._status_lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+        self._status_lbl.setText(f"⚙️ Sintetizando pixel art Pokémon para '{q}'…")
+
+        def _worker():
+            try:
+                from core.pixel_avatars import export_character_sprites, generate_custom_marvel_character
+                bp = generate_custom_marvel_character(q)
+                export_character_sprites(bp["id"])
+                self._gen_done_sig.emit(True, bp["id"], f"✅ '{bp['name']}' gerado, exportado em PNG e ativado no HUD!")
+            except Exception as exc:
+                self._gen_done_sig.emit(False, "", f"❌ Falha ao gerar personagem: {exc}")
+
+        threading.Thread(target=_worker, daemon=True, name="pixel-marvel-gen").start()
+
+    def _on_gen_finished(self, ok: bool, cid: str, msg: str):
+        self._busy = False
+        if ok and cid:
+            from memory.config_manager import get_pixel_avatar_config
+            st = get_pixel_avatar_config()["pixel_style"]
+            self.applied.emit(cid, st, True)
+            QTimer.singleShot(0, lambda: self._rebuild(msg))
+        else:
+            if hasattr(self, "_gen_btn"):
+                self._gen_btn.setEnabled(True)
+            if hasattr(self, "_status_lbl"):
+                self._status_lbl.setStyleSheet("color: #ff6b6b; background: transparent;")
+                self._status_lbl.setText(msg)
+
+
 class _ScrollSafeCombo(QComboBox):
     """A dropdown that does not change when you scroll past it.
 
@@ -4762,12 +5101,16 @@ class MainWindow(QMainWindow):
     _name_update_sig = pyqtSignal(str, str, str, str, bool)  # (name, user_name, ui_color, voice, force_reconnect)
     _voice_bio_open_sig = pyqtSignal(str, bool)              # (prefill_name, auto_record)
     _voice_event_sig    = pyqtSignal(str, str, float)        # (event_type, speaker_name, similarity_pct)
+    _pixel_gallery_sig  = pyqtSignal()
+    _pixel_apply_sig    = pyqtSignal(str, str, bool)         # (character_id, pixel_style, activate_hud)
 
     def __init__(self, face_path: str):
         super().__init__()
         self._name_update_sig.connect(self._apply_name_update)
         self._voice_bio_open_sig.connect(self._open_voice_biometrics)
         self._voice_event_sig.connect(self._on_voice_biometric_event)
+        self._pixel_gallery_sig.connect(self._open_pixel_avatar_gallery)
+        self._pixel_apply_sig.connect(self._apply_pixel_avatar_selection)
         self._face_path = face_path
         self._hologram_window = None
 
@@ -5756,7 +6099,8 @@ class MainWindow(QMainWindow):
         brand.addWidget(self._title_lbl); brand.addWidget(self._sub_lbl); lay.addLayout(brand); lay.addStretch()
 
         self._voice_badge_btn = QPushButton("🔐 Biometria")
-        self._voice_badge_btn.setFixedHeight(32)
+        self._voice_badge_btn.setFixedHeight(34)
+        self._voice_badge_btn.setMinimumWidth(134)
         self._voice_badge_btn.setFont(QFont("Noto Sans", 8, QFont.Weight.Bold))
         self._voice_badge_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._voice_badge_btn.clicked.connect(lambda: self._open_voice_biometrics())
@@ -5780,6 +6124,7 @@ class MainWindow(QMainWindow):
         menu.setStyleSheet(f"QMenu {{background:{C.PANEL};color:{C.TEXT};padding:8px;}} QMenu::item:selected {{background:{C.PANEL2};}}")
         menu.addAction("Holo Motion · movimento 3D", lambda: self._handle_hologram("open"))
         menu.addAction("Biometria de Voz · Voice Lock", lambda: self._open_voice_biometrics())
+        menu.addAction("Avatares Marvel · Pixel Pokémon", lambda: self._open_pixel_avatar_gallery())
         apps.setMenu(menu)
         lay.addWidget(apps)
         lay.addSpacing(18)
@@ -5825,8 +6170,15 @@ class MainWindow(QMainWindow):
         self._uptime_lbl=label("UP  --:--",C.TEXT_MED); self._proc_lbl=label("PROC  --",C.TEXT_DIM)
         lay.addWidget(self._uptime_lbl); lay.addWidget(self._proc_lbl)
         lay.addStretch(); lay.addWidget(label("ACESSO RÁPIDO",C.TEXT_MED,9))
-        for title, callback in (("Holo Motion",lambda: self._handle_hologram("open")),("Modelo e conexão",self._open_providers),("Áudio e microfone",self._open_audio_devices),("Memória",self._open_memory_panel)):
-            button=QPushButton(title); button.setFixedHeight(34); button.setFont(QFont("Noto Sans",9)); button.setCursor(Qt.CursorShape.PointingHandCursor)
+        for title, callback in (
+            ("Avatares Marvel", self._open_pixel_avatar_gallery),
+            ("Biometria de Voz", lambda: self._open_voice_biometrics()),
+            ("Holo Motion", lambda: self._handle_hologram("open")),
+            ("Modelo e conexão", self._open_providers),
+            ("Áudio e microfone", self._open_audio_devices),
+            ("Memória", self._open_memory_panel),
+        ):
+            button=QPushButton(title); button.setFixedHeight(30); button.setFont(QFont("Noto Sans",9)); button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setStyleSheet(f"QPushButton {{background: {C.PANEL}; color: {C.TEXT_MED}; border: 1px solid {C.BORDER}; border-radius: 7px; text-align: left; padding-left: 10px;}} QPushButton:hover {{border-color: {C.PRI}; color: {C.WHITE};}}")
             button.clicked.connect(callback); lay.addWidget(button)
         lay.addSpacing(2); lay.addWidget(label("ULTRON  /  "+_OS.upper()))
@@ -5998,6 +6350,14 @@ class MainWindow(QMainWindow):
         vbio_btn.setStyleSheet(_BTN_STYLE_DIM)
         vbio_btn.clicked.connect(lambda: self._open_voice_biometrics())
         lay.addWidget(vbio_btn)
+
+        pix_btn = QPushButton("👾  AVATARES MARVEL (PIXEL)")
+        pix_btn.setFixedHeight(26)
+        pix_btn.setFont(QFont("Courier New", 7))
+        pix_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pix_btn.setStyleSheet(_BTN_STYLE_DIM)
+        pix_btn.clicked.connect(self._open_pixel_avatar_gallery)
+        lay.addWidget(pix_btn)
 
         plugin_btn = QPushButton("🧩  PLUGINS")
         plugin_btn.setFixedHeight(26)
@@ -6918,7 +7278,10 @@ class MainWindow(QMainWindow):
             QPushButton:hover {{ color: {C.WHITE}; border: 1px solid {C.BORDER_B}; }}"""
         if cur == "matrix":
             self._hud_btn.setText("✨  HUD: NEURAL SPHERE")
-            self._hud_btn.setToolTip("3D Golden holographic AI neural core. Tap to switch to the animated face.")
+            self._hud_btn.setToolTip("3D holographic AI neural core. Tap to switch to Marvel Pixel Avatars.")
+        elif cur == "pixel":
+            self._hud_btn.setText("👾  HUD: MARVEL PIXEL (POKÉMON)")
+            self._hud_btn.setToolTip("Animated Pokémon-style Marvel pixel avatar. Tap to switch to Animated Face.")
         elif cur == "face":
             self._hud_btn.setText("🧑  HUD: ANIMATED FACE")
             self._hud_btn.setToolTip("An animated head that speaks your words. Tap to switch to the reactor core.")
@@ -6928,10 +7291,12 @@ class MainWindow(QMainWindow):
         self._hud_btn.setStyleSheet(style)
 
     def _toggle_hud_style(self):
-        """Swap the centrepiece between neural sphere, animated face and reactor core."""
+        """Swap the centrepiece between neural sphere, Marvel Pokémon pixel avatar, animated face and reactor core."""
         from memory.config_manager import get_hud_style, save_hud_style
         cur = get_hud_style()
         if cur == "matrix":
+            want = "pixel"
+        elif cur == "pixel":
             want = "face"
         elif cur == "face":
             want = "core"
@@ -6939,6 +7304,8 @@ class MainWindow(QMainWindow):
             want = "matrix"
         save_hud_style(want)
         try:
+            if self.hud._pixel_avatar is not None:
+                self.hud._pixel_avatar.reload_from_config()
             self.hud.hud_style = want
             self.hud.update()
         except Exception:
@@ -6946,6 +7313,7 @@ class MainWindow(QMainWindow):
         self._refresh_hud_btn()
         labels = {
             "matrix": "3D neural sphere matrix",
+            "pixel": "Marvel Pokémon pixel avatar",
             "face": "animated face",
             "core": "reactor core"
         }
@@ -7312,6 +7680,39 @@ class MainWindow(QMainWindow):
             self._voice_badge_reset_timer.start(3500)
         else:
             self._refresh_voice_lock_badge()
+
+    # ── Pokémon-style Marvel Pixel Avatars Gallery ───────────────────────────
+
+    def _open_pixel_avatar_gallery(self):
+        prev = getattr(self, "_pixel_gallery_overlay", None)
+        if prev is not None:
+            try:
+                prev.hide()
+                prev.deleteLater()
+            except Exception:
+                pass
+        ov = PixelAvatarGalleryOverlay(parent=self.centralWidget())
+        ov.applied.connect(self._apply_pixel_avatar_selection)
+        self._centre_overlay(ov)
+        self._pixel_gallery_overlay = ov
+
+    def _apply_pixel_avatar_selection(self, character_id: str, pixel_style: str, activate_hud: bool = True):
+        from memory.config_manager import save_hud_style, save_pixel_avatar_config
+        save_pixel_avatar_config(
+            character_id=character_id or None,
+            pixel_style=pixel_style or None,
+            auto_persona_sync=(character_id in ("ultron_mcu", "friday_holo")) if character_id else None,
+        )
+        want_hud = "pixel" if activate_hud else "matrix"
+        save_hud_style(want_hud)
+        try:
+            if self.hud._pixel_avatar is not None:
+                self.hud._pixel_avatar.reload_from_config()
+            self.hud.hud_style = want_hud
+            self.hud.update()
+        except Exception:
+            pass
+        self._refresh_hud_btn()
 
     # ── Irreversible-action confirmation ─────────────────────────────────────
 
@@ -7769,6 +8170,14 @@ class JarvisUI:
     def notify_voice_biometric_event(self, event_type: str, speaker_name: str = "", similarity_pct: float = 0.0) -> None:
         """Thread-safe: Update the HUD Voice Lock pill on verified/blocked speaker events."""
         self._win._voice_event_sig.emit(str(event_type), str(speaker_name or ""), float(similarity_pct))
+
+    def open_pixel_avatar_gallery(self) -> None:
+        """Thread-safe: Open the Marvel Pokémon Pixel Avatar Gallery & Generator on the HUD."""
+        self._win._pixel_gallery_sig.emit()
+
+    def apply_pixel_avatar(self, character_id: str = "", pixel_style: str = "", activate_hud: bool = True) -> None:
+        """Thread-safe: Switch the active Marvel pixel avatar / Pokémon style on the HUD."""
+        self._win._pixel_apply_sig.emit(str(character_id or ""), str(pixel_style or ""), bool(activate_hud))
 
     def start_speaking(self):
         self.set_state("SPEAKING")
